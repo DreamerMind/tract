@@ -15,8 +15,15 @@ use super::einsum_matmul::EinSumMatMul;
 pub type Impl = (Box<dyn MatMatMul>, usize, Option<PanelExtractor>);
 pub type Strat = (ModePicker, Box<dyn MMMInputFormat>, Vec<Impl>);
 
+/// The returned format is how the weights are *stored*, so when the impl reaches
+/// its kernel through a panel extractor it is the extractor's source, not the
+/// kernel's own A packing — the kernel never sees the stored form.
 fn single_strat(it: Impl) -> Strat {
-    (ModePicker::Single, it.0.packings()[it.1].0.clone(), vec![it])
+    let stored =
+        it.2.as_ref()
+            .map(|pe| clone_box(&*pe.from))
+            .unwrap_or_else(|| it.0.packings()[it.1].0.clone());
+    (ModePicker::Single, stored, vec![it])
 }
 
 pub fn strategize(model: &TypedModel, node: &TypedNode, op: &EinSumMatMul) -> TractResult<Strat> {
@@ -52,14 +59,31 @@ pub fn strategize(model: &TypedModel, node: &TypedNode, op: &EinSumMatMul) -> Tr
             impls.into_iter().max_by_key(|(m, _, pe)| (m.nr() == 1, pe.is_none(), m.mr())).unwrap();
         return Ok(single_strat(it));
     }
-    if op.n.as_i64().is_some_and(|n| n > 1) {
+    if let Some(n) = op.n.as_i64()
+        && n > 1
+    {
         // For a 2D matmul (n > 1) a GEMV kernel (nr == 1) is a poor fit: it
         // processes one output column per pass. Demote nr == 1 so it never wins
         // the `nr * mr` tie against a square tile (e.g. i8 64x1 vs 8x8 both have
         // nr*mr == 64). Ordering among nr > 1 kernels is left untouched.
+        //
+        // Whether a real tile outranks avoiding a panel extraction depends on n.
+        // When the weights are block-quantised the only native kernel may be the
+        // GEMV one, and the extraction is paid once per n-tile rather than once
+        // per column -- but it is a fixed cost, so it needs enough columns to
+        // amortise. Measured on Q4_0 (m=9216, k=2560), extracting into
+        // fma_mmm_f32_32x3 costs 1.65x the n GEMV passes at n=2 and is still
+        // behind at n=4; it pulls ahead between n=4 and n=6. Below the crossover
+        // avoiding the extraction keeps priority, as it did before.
+        let amortises_extraction = n >= 5;
         let it = impls
             .into_iter()
-            .max_by_key(|(m, _, pe)| (pe.is_none(), m.nr() > 1, m.nr() * m.mr()))
+            .max_by_key(|(m, _, pe)| {
+                let (tile, native) = (m.nr() > 1, pe.is_none());
+                let (first, second) =
+                    if amortises_extraction { (tile, native) } else { (native, tile) };
+                (first, second, m.nr() * m.mr())
+            })
             .unwrap();
         return Ok(single_strat(it));
     }

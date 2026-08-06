@@ -87,43 +87,43 @@ Windows ABI:
 
 {{L}}q40f32:
     // ymm0-3: acc
-    // ymm4-7: scales
+    // ymm4-7: per-block acc, folded into ymm0-3 (scaled) once every 32 k
+    // ymm8: scratch for the scales at the end of a block
+    // ymm9-12: unpacked nibbles
     // ymm13: 8
     // ymm14: mask
     // ymm15: b value
+    // r9: start of the current block, where its scales live
+    //
+    // The scale is one f16 per row per 32-k block, so it is constant across the
+    // inner loop: sum b*(w-8) over the block first and scale once at the end,
+    // rather than scaling all 32 values on the way through.
     vbroadcastss    ymm14, dword ptr [{{offset}} {{L}}q40f32_mask]
     vbroadcastss    ymm13, dword ptr [{{offset}} {{L}}q40f32_eight]
 
 {{L}}q40f32_outerloop:
-    // scales
-    vmovaps         xmm4, [rax]
-    vmovaps         xmm5, [rax + 16]
-    vmovaps         xmm6, [rax + 32]
-    vmovaps         xmm7, [rax + 48]
-    vcvtph2ps       ymm4, xmm4
-    vcvtph2ps       ymm5, xmm5
-    vcvtph2ps       ymm6, xmm6
-    vcvtph2ps       ymm7, xmm7
+    mov             r9, rax                 // scales stay here, weights follow
     add             rax, 64
+
+    vxorps          ymm4, ymm4, ymm4
+    vxorps          ymm5, ymm5, ymm5
+    vxorps          ymm6, ymm6, ymm6
+    vxorps          ymm7, ymm7, ymm7
 
     mov             rdx, 32
 
 {{L}}q40f32_innerloop:
     vbroadcastss    ymm15, dword ptr [rcx]
-    vmovaps         xmm8, [rax]            // 32 nibbles
 
-    vpand           xmm10, xmm8, xmm14      // 16 bytes
-
-    vpmovzxbd       ymm9, xmm10            // 8 u32
-
-    vpermilpd       xmm10, xmm10, 1        // swap 64bit halves
-    vpmovzxbd       ymm10, xmm10            // 8 u32
-
-    vpsrlw          xmm8, xmm8, 4
-    vpand           xmm12, xmm8, xmm14      // 16 bytes
-    vpmovzxbd       ymm11, xmm12            // 8 u32
-    vpermilpd       xmm12, xmm12, 1        // swap 64bit halves
-    vpmovzxbd       ymm12, xmm12            // 8 u32
+    // Zero-extending each byte to a dword puts the two nibbles of row r and
+    // row r+16 in one lane, so a shift and a mask separate them: no in-register
+    // shuffling, and the high nibble needs no mask.
+    vpmovzxbd       ymm9,  qword ptr [rax]      // bytes 0-7
+    vpmovzxbd       ymm10, qword ptr [rax + 8]  // bytes 8-15
+    vpsrld          ymm11, ymm9, 4              // rows 16-23
+    vpsrld          ymm12, ymm10, 4             // rows 24-31
+    vpand           ymm9,  ymm9,  ymm14         // rows 0-7
+    vpand           ymm10, ymm10, ymm14         // rows 8-15
 
     vpsubd          ymm9, ymm9, ymm13
     vpsubd          ymm10, ymm10, ymm13
@@ -135,20 +135,28 @@ Windows ABI:
     vcvtdq2ps       ymm11, ymm11
     vcvtdq2ps       ymm12, ymm12
 
-    vmulps          ymm9, ymm9, ymm4
-    vmulps          ymm10, ymm10, ymm5
-    vmulps          ymm11, ymm11, ymm6
-    vmulps          ymm12, ymm12, ymm7
-
-    vfmadd231ps     ymm0, ymm15, ymm9
-    vfmadd231ps     ymm1, ymm15, ymm10
-    vfmadd231ps     ymm2, ymm15, ymm11
-    vfmadd231ps     ymm3, ymm15, ymm12
+    vfmadd231ps     ymm4, ymm15, ymm9
+    vfmadd231ps     ymm5, ymm15, ymm10
+    vfmadd231ps     ymm6, ymm15, ymm11
+    vfmadd231ps     ymm7, ymm15, ymm12
 
     add             rax, 16
     add             rcx, 4
     sub             rdx, 1
     jnz             {{L}}q40f32_innerloop
+
+    vmovaps         xmm8, [r9]
+    vcvtph2ps       ymm8, xmm8
+    vfmadd231ps     ymm0, ymm4, ymm8
+    vmovaps         xmm8, [r9 + 16]
+    vcvtph2ps       ymm8, xmm8
+    vfmadd231ps     ymm1, ymm5, ymm8
+    vmovaps         xmm8, [r9 + 32]
+    vcvtph2ps       ymm8, xmm8
+    vfmadd231ps     ymm2, ymm6, ymm8
+    vmovaps         xmm8, [r9 + 48]
+    vcvtph2ps       ymm8, xmm8
+    vfmadd231ps     ymm3, ymm7, ymm8
 
     sub             rbx, 32
     jnz             {{L}}q40f32_outerloop
@@ -165,16 +173,13 @@ Windows ABI:
     vbroadcastss    ymm13, dword ptr [{{offset}} {{L}}q40f32_eight]
 
 {{L}}q40f16_outerloop:
-    // scales
-    vmovaps         xmm4, [rax]
-    vmovaps         xmm5, [rax + 16]
-    vmovaps         xmm6, [rax + 32]
-    vmovaps         xmm7, [rax + 48]
-    vcvtph2ps       ymm4, xmm4
-    vcvtph2ps       ymm5, xmm5
-    vcvtph2ps       ymm6, xmm6
-    vcvtph2ps       ymm7, xmm7
+    mov             r9, rax                 // scales stay here, weights follow
     add             rax, 64
+
+    vxorps          ymm4, ymm4, ymm4
+    vxorps          ymm5, ymm5, ymm5
+    vxorps          ymm6, ymm6, ymm6
+    vxorps          ymm7, ymm7, ymm7
 
     mov             rdx, 32
 
@@ -182,20 +187,12 @@ Windows ABI:
     vpbroadcastw    ymm15, word ptr [rcx]
     vcvtph2ps       ymm15, xmm15
 
-    vmovaps         xmm8, [rax]            // 32 nibbles
-
-    vpand           xmm10, xmm8, xmm14      // 16 bytes
-
-    vpmovzxbd       ymm9, xmm10            // 8 u32
-
-    vpermilpd       xmm10, xmm10, 1        // swap 64bit halves
-    vpmovzxbd       ymm10, xmm10            // 8 u32
-
-    vpsrlw          xmm8, xmm8, 4
-    vpand           xmm12, xmm8, xmm14      // 16 bytes
-    vpmovzxbd       ymm11, xmm12            // 8 u32
-    vpermilpd       xmm12, xmm12, 1        // swap 64bit halves
-    vpmovzxbd       ymm12, xmm12            // 8 u32
+    vpmovzxbd       ymm9,  qword ptr [rax]      // bytes 0-7
+    vpmovzxbd       ymm10, qword ptr [rax + 8]  // bytes 8-15
+    vpsrld          ymm11, ymm9, 4              // rows 16-23
+    vpsrld          ymm12, ymm10, 4             // rows 24-31
+    vpand           ymm9,  ymm9,  ymm14         // rows 0-7
+    vpand           ymm10, ymm10, ymm14         // rows 8-15
 
     vpsubd          ymm9, ymm9, ymm13
     vpsubd          ymm10, ymm10, ymm13
@@ -207,20 +204,28 @@ Windows ABI:
     vcvtdq2ps       ymm11, ymm11
     vcvtdq2ps       ymm12, ymm12
 
-    vmulps          ymm9, ymm9, ymm4
-    vmulps          ymm10, ymm10, ymm5
-    vmulps          ymm11, ymm11, ymm6
-    vmulps          ymm12, ymm12, ymm7
-
-    vfmadd231ps     ymm0, ymm15, ymm9
-    vfmadd231ps     ymm1, ymm15, ymm10
-    vfmadd231ps     ymm2, ymm15, ymm11
-    vfmadd231ps     ymm3, ymm15, ymm12
+    vfmadd231ps     ymm4, ymm15, ymm9
+    vfmadd231ps     ymm5, ymm15, ymm10
+    vfmadd231ps     ymm6, ymm15, ymm11
+    vfmadd231ps     ymm7, ymm15, ymm12
 
     add             rax, 16
     add             rcx, 2
     sub             rdx, 1
     jnz             {{L}}q40f16_innerloop
+
+    vmovaps         xmm8, [r9]
+    vcvtph2ps       ymm8, xmm8
+    vfmadd231ps     ymm0, ymm4, ymm8
+    vmovaps         xmm8, [r9 + 16]
+    vcvtph2ps       ymm8, xmm8
+    vfmadd231ps     ymm1, ymm5, ymm8
+    vmovaps         xmm8, [r9 + 32]
+    vcvtph2ps       ymm8, xmm8
+    vfmadd231ps     ymm2, ymm6, ymm8
+    vmovaps         xmm8, [r9 + 48]
+    vcvtph2ps       ymm8, xmm8
+    vfmadd231ps     ymm3, ymm7, ymm8
 
     sub             rbx, 32
     jnz             {{L}}q40f16_outerloop

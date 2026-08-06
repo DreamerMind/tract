@@ -11,14 +11,18 @@ pub fn plug(ops: &mut Ops) {
     ]);
 }
 
+// `to` must be `dyn_eq` to the A packing of the kernels that consume it, and
+// that comparison includes the alignment: the mr=32 f32 kernels are declared
+// `@(256,4)`, so these extractors have to advertise 256 rather than the default
+// vector size, or `list_impls` finds no kernel to pair them with.
 panel_extractor!(kernel_packed_32_q40_to_f32 as packed_32_q40_to_f32(
     Box::new(super::mmm::pq40_r32()),
-    f32::packing(32).align(32)
+    f32::packing(32).align(256)
 ) where(AVX2));
 
 panel_extractor!(kernel_packed_32_q20t_to_f32 as packed_32_q20t_to_f32(
     Box::new(super::mmm::pq20t_r32()),
-    f32::packing(32).align(32)
+    f32::packing(32).align(256)
 ) where(AVX2));
 
 // AVX2 unpack of a ternary (Q2_0_T) r=32, zip=0 panel into an f32 packing(32) panel.
@@ -148,7 +152,7 @@ unsafe fn kernel_packed_32_q20t_to_f32(input: *const u8, output: *mut u8, k: usi
 
 panel_extractor!(kernel_packed_32_f16_to_f32 as packed_32_f16_to_f32(
     Box::new(PackedFormat::new(f16::datum_type(), 32, 32)),
-    f32::packing(32).align(32)
+    f32::packing(32).align(256)
 ) where(AVX2));
 
 #[target_feature(enable = "avx2")]
@@ -174,35 +178,34 @@ unsafe fn kernel_packed_32_q40_to_f32(input: *const u8, output: *mut u8, k: usiz
         vcvtph2ps       ymm7, xmm7
         add             {i}, 64
 
+        // -8*scale, so the inner loop can fold the zero-point into one FMA
+        vmulps          ymm0, ymm4, ymm13
+        vmulps          ymm1, ymm5, ymm13
+        vmulps          ymm2, ymm6, ymm13
+        vmulps          ymm3, ymm7, ymm13
+
         mov {k2}, 32
     3:
-        vmovaps         xmm8, [{i}]            // 32 nibbles
-        vpand           xmm10, xmm8, xmm14     // 16 bytes
-        vpmovzxbd       ymm9, xmm10            // 8 u32
-
-        vpermilpd       xmm10, xmm10, 1        // swap 64bit halves
-        vpmovzxbd       ymm10, xmm10           // 8 u32
-
-        vpsrlw          xmm8, xmm8, 4
-        vpand           xmm12, xmm8, xmm14      // 16 bytes
-        vpmovzxbd       ymm11, xmm12            // 8 u32
-        vpermilpd       xmm12, xmm12, 1         // swap 64bit halves
-        vpmovzxbd       ymm12, xmm12            // 8 u32
-
-        vpsubd          ymm9, ymm9, ymm13
-        vpsubd          ymm10, ymm10, ymm13
-        vpsubd          ymm11, ymm11, ymm13
-        vpsubd          ymm12, ymm12, ymm13
+        // Zero-extending each byte to a dword puts the nibbles of row r and row
+        // r+16 in the same lane, so a shift and a mask separate them with no
+        // cross-lane shuffling, and the high nibble needs no mask at all.
+        vpmovzxbd       ymm9,  qword ptr [{i}]      // bytes 0-7
+        vpmovzxbd       ymm10, qword ptr [{i} + 8]  // bytes 8-15
+        vpsrld          ymm11, ymm9, 4              // rows 16-23
+        vpsrld          ymm12, ymm10, 4             // rows 24-31
+        vpand           ymm9,  ymm9,  ymm14         // rows 0-7
+        vpand           ymm10, ymm10, ymm14         // rows 8-15
 
         vcvtdq2ps       ymm9, ymm9
         vcvtdq2ps       ymm10, ymm10
         vcvtdq2ps       ymm11, ymm11
         vcvtdq2ps       ymm12, ymm12
 
-        vmulps          ymm9, ymm9, ymm4
-        vmulps          ymm10, ymm10, ymm5
-        vmulps          ymm11, ymm11, ymm6
-        vmulps          ymm12, ymm12, ymm7
+        // (w - 8) * scale == w*scale + (-8*scale)
+        vfmadd213ps     ymm9,  ymm4, ymm0
+        vfmadd213ps     ymm10, ymm5, ymm1
+        vfmadd213ps     ymm11, ymm6, ymm2
+        vfmadd213ps     ymm12, ymm7, ymm3
 
         vmovaps         [{o}], ymm9
         vmovaps         [{o}+32], ymm10
@@ -218,7 +221,8 @@ unsafe fn kernel_packed_32_q40_to_f32(input: *const u8, output: *mut u8, k: usiz
         jnz 2b;
             ",
         mask = in(reg) &0x0F0F0F0F,
-        eight = in(reg) &0x08,
+        // -8.0f32: the Q4_0 zero point, folded into the dequantising FMA
+        eight = in(reg) &0xC1000000u32,
         k = inout(reg) k => _,
         k2 = out(reg) _,
         i = inout(reg) input => _,
