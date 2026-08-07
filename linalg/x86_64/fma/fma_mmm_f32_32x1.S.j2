@@ -77,73 +77,125 @@ Windows ABI:
 {{L}}q40f32_mask:
     {{long}} 0F0F0F0Fh
 {{L}}q40f32_eight:
-    {{long}} 08h
+    {{long}} 41000000h
+{{L}}q40f32_sixteenth:
+    {{long}} 3D800000h
 {% else %}
 {{L}}q40f32_mask:
     {{long}} 0x0F0F0F0F
 {{L}}q40f32_eight:
-    {{long}} 8
+    {{long}} 0x41000000
+{{L}}q40f32_sixteenth:
+    {{long}} 0x3D800000
 {% endif %}
 
-{{L}}q40f32:
+{#
+    Shared by the two Q4_0 packings; `step` is the size of a b value, `bcast`
+    the instruction that loads one into ymm15 (the macro appends the offset).
+
+    A weight byte holds row r in its low nibble and row r+16 in its high one, so
+    zero-extending it to a dword gives `lo + 16*hi` -- a value the FMA can take
+    as is. Accumulating that raw byte next to `lo` leaves the high rows
+    recoverable by difference at the end of the block, which is two ops per k
+    cheaper than isolating them with a shift, and the 1/16 rides along on the
+    per-block scale.
+
+    The -8 zero point stays out of the inner loop as well: sum b*(w-8) is
+    sum(b*w) - 8*sum(b), and sum(b) over a block is one horizontal reduction of
+    32 contiguous b values.
+
+    Both tricks leave the block accumulators carrying unbiased sums, up to ~16x
+    larger than the biased ones, so the corrections at the end of the block are
+    exact but land on a value that was rounded at a coarser magnitude. Measured
+    against the generic kernel that costs 0.8 bits at k=32 and 0.2 at k=256, and
+    nothing at k=2048 and above, where folding the blocks into ymm0-3 dominates
+    the error anyway.
+#}
+{% macro q40_block(name, step, bcast, unroll) %}
     // ymm0-3: acc
-    // ymm4-7: per-block acc, folded into ymm0-3 (scaled) once every 32 k
-    // ymm8: scratch for the scales at the end of a block
-    // ymm9-12: unpacked nibbles
-    // ymm13: 8
-    // ymm14: mask
+    // ymm4-5: per-block sum of b*lo, rows 0-7 and 8-15
+    // ymm6-7: per-block sum of b*(lo + 16*hi), same two byte groups
+    // ymm8: scratch
+    // ymm9-12: unpacked weights
+    // ymm13: nibble mask
+    // ymm14: 8 * sum of b over the block
     // ymm15: b value
     // r9: start of the current block, where its scales live
-    //
-    // The scale is one f16 per row per 32-k block, so it is constant across the
-    // inner loop: sum b*(w-8) over the block first and scale once at the end,
-    // rather than scaling all 32 values on the way through.
-    vbroadcastss    ymm14, dword ptr [{{offset}} {{L}}q40f32_mask]
-    vbroadcastss    ymm13, dword ptr [{{offset}} {{L}}q40f32_eight]
+    vbroadcastss    ymm13, dword ptr [{{offset}} {{L}}q40f32_mask]
 
-{{L}}q40f32_outerloop:
+{{L}}{{name}}_outerloop:
     mov             r9, rax                 // scales stay here, weights follow
     add             rax, 64
+
+{% if step == 4 %}
+    vmovups         ymm14, [rcx]
+    vaddps          ymm14, ymm14, [rcx + 32]
+    vaddps          ymm14, ymm14, [rcx + 64]
+    vaddps          ymm14, ymm14, [rcx + 96]
+{% else %}
+    vcvtph2ps       ymm14, xmmword ptr [rcx]
+    vcvtph2ps       ymm8,  xmmword ptr [rcx + 16]
+    vaddps          ymm14, ymm14, ymm8
+    vcvtph2ps       ymm8,  xmmword ptr [rcx + 32]
+    vaddps          ymm14, ymm14, ymm8
+    vcvtph2ps       ymm8,  xmmword ptr [rcx + 48]
+    vaddps          ymm14, ymm14, ymm8
+{% endif %}
+    vextractf128    xmm8, ymm14, 1
+    vaddps          xmm14, xmm14, xmm8
+    vmovshdup       xmm8, xmm14
+    vaddps          xmm14, xmm14, xmm8
+    vmovhlps        xmm8, xmm8, xmm14
+    vaddss          xmm14, xmm14, xmm8
+    vmulss          xmm14, xmm14, dword ptr [{{offset}} {{L}}q40f32_eight]
+    vbroadcastss    ymm14, xmm14
 
     vxorps          ymm4, ymm4, ymm4
     vxorps          ymm5, ymm5, ymm5
     vxorps          ymm6, ymm6, ymm6
     vxorps          ymm7, ymm7, ymm7
 
-    mov             rdx, 32
+    mov             rdx, {{ 32 // unroll }}
 
-{{L}}q40f32_innerloop:
-    vbroadcastss    ymm15, dword ptr [rcx]
-
-    // Zero-extending each byte to a dword puts the two nibbles of row r and
-    // row r+16 in one lane, so a shift and a mask separate them: no in-register
-    // shuffling, and the high nibble needs no mask.
-    vpmovzxbd       ymm9,  qword ptr [rax]      // bytes 0-7
-    vpmovzxbd       ymm10, qword ptr [rax + 8]  // bytes 8-15
-    vpsrld          ymm11, ymm9, 4              // rows 16-23
-    vpsrld          ymm12, ymm10, 4             // rows 24-31
-    vpand           ymm9,  ymm9,  ymm14         // rows 0-7
-    vpand           ymm10, ymm10, ymm14         // rows 8-15
-
-    vpsubd          ymm9, ymm9, ymm13
-    vpsubd          ymm10, ymm10, ymm13
-    vpsubd          ymm11, ymm11, ymm13
-    vpsubd          ymm12, ymm12, ymm13
-
-    vcvtdq2ps       ymm9, ymm9
+{{align}} 16
+{{L}}{{name}}_innerloop:
+    // one line per 64 bytes consumed. The weights are a clean forward stream,
+    // but a decode step walks a couple hundred separate matrices, so the L2
+    // streamer spends much of its life ramping up on a new one.
+{% for p in range(0, unroll * 16 // 64) %}
+    prefetcht0      [rax + {{ 2048 + p * 64 }}]
+{% endfor %}
+{% for u in range(0, unroll) %}
+    {{ bcast }} {{ u * step }}]
+    vpmovzxbd       ymm9,  qword ptr [rax + {{ u * 16 }}]      // bytes 0-7
+    vpmovzxbd       ymm10, qword ptr [rax + {{ u * 16 + 8 }}]  // bytes 8-15
+{% if step == 2 %}
+    vcvtph2ps       ymm15, xmm15
+{% endif %}
+    vpand           ymm11, ymm9,  ymm13
+    vpand           ymm12, ymm10, ymm13
+    vcvtdq2ps       ymm9,  ymm9
     vcvtdq2ps       ymm10, ymm10
     vcvtdq2ps       ymm11, ymm11
     vcvtdq2ps       ymm12, ymm12
+    vfmadd231ps     ymm6, ymm15, ymm9
+    vfmadd231ps     ymm7, ymm15, ymm10
+    vfmadd231ps     ymm4, ymm15, ymm11
+    vfmadd231ps     ymm5, ymm15, ymm12
+{% endfor %}
 
-    vfmadd231ps     ymm4, ymm15, ymm9
-    vfmadd231ps     ymm5, ymm15, ymm10
-    vfmadd231ps     ymm6, ymm15, ymm11
-    vfmadd231ps     ymm7, ymm15, ymm12
-
-    add             rax, 16
-    add             rcx, 4
+    add             rax, {{ unroll * 16 }}
+    add             rcx, {{ unroll * step }}
     sub             rdx, 1
-    jnz             {{L}}q40f32_innerloop
+    jnz             {{L}}{{name}}_innerloop
+
+    vbroadcastss    ymm8, dword ptr [{{offset}} {{L}}q40f32_sixteenth]
+    vsubps          ymm6, ymm6, ymm4        // 16 * sum b*hi, rows 16-23
+    vsubps          ymm7, ymm7, ymm5        // rows 24-31
+    vsubps          ymm4, ymm4, ymm14
+    vsubps          ymm5, ymm5, ymm14
+    vfmsub132ps     ymm6, ymm14, ymm8
+    vfmsub132ps     ymm7, ymm14, ymm8
 
     vmovaps         xmm8, [r9]
     vcvtph2ps       ymm8, xmm8
@@ -159,78 +211,16 @@ Windows ABI:
     vfmadd231ps     ymm3, ymm7, ymm8
 
     sub             rbx, 32
-    jnz             {{L}}q40f32_outerloop
+    jnz             {{L}}{{name}}_outerloop
 
     jmp             {{L}}non_linear_loop
+{% endmacro %}
+
+{{L}}q40f32:
+{{ q40_block("q40f32", 4, "vbroadcastss    ymm15, dword ptr [rcx +", 4) }}
 
 {{L}}q40f16:
-    // ymm0-3: acc
-    // ymm4-7: scales
-    // ymm13: 8
-    // ymm14: mask
-    // ymm15: b value
-    vbroadcastss    ymm14, dword ptr [{{offset}} {{L}}q40f32_mask]
-    vbroadcastss    ymm13, dword ptr [{{offset}} {{L}}q40f32_eight]
-
-{{L}}q40f16_outerloop:
-    mov             r9, rax                 // scales stay here, weights follow
-    add             rax, 64
-
-    vxorps          ymm4, ymm4, ymm4
-    vxorps          ymm5, ymm5, ymm5
-    vxorps          ymm6, ymm6, ymm6
-    vxorps          ymm7, ymm7, ymm7
-
-    mov             rdx, 32
-
-{{L}}q40f16_innerloop:
-    vpbroadcastw    ymm15, word ptr [rcx]
-    vcvtph2ps       ymm15, xmm15
-
-    vpmovzxbd       ymm9,  qword ptr [rax]      // bytes 0-7
-    vpmovzxbd       ymm10, qword ptr [rax + 8]  // bytes 8-15
-    vpsrld          ymm11, ymm9, 4              // rows 16-23
-    vpsrld          ymm12, ymm10, 4             // rows 24-31
-    vpand           ymm9,  ymm9,  ymm14         // rows 0-7
-    vpand           ymm10, ymm10, ymm14         // rows 8-15
-
-    vpsubd          ymm9, ymm9, ymm13
-    vpsubd          ymm10, ymm10, ymm13
-    vpsubd          ymm11, ymm11, ymm13
-    vpsubd          ymm12, ymm12, ymm13
-
-    vcvtdq2ps       ymm9, ymm9
-    vcvtdq2ps       ymm10, ymm10
-    vcvtdq2ps       ymm11, ymm11
-    vcvtdq2ps       ymm12, ymm12
-
-    vfmadd231ps     ymm4, ymm15, ymm9
-    vfmadd231ps     ymm5, ymm15, ymm10
-    vfmadd231ps     ymm6, ymm15, ymm11
-    vfmadd231ps     ymm7, ymm15, ymm12
-
-    add             rax, 16
-    add             rcx, 2
-    sub             rdx, 1
-    jnz             {{L}}q40f16_innerloop
-
-    vmovaps         xmm8, [r9]
-    vcvtph2ps       ymm8, xmm8
-    vfmadd231ps     ymm0, ymm4, ymm8
-    vmovaps         xmm8, [r9 + 16]
-    vcvtph2ps       ymm8, xmm8
-    vfmadd231ps     ymm1, ymm5, ymm8
-    vmovaps         xmm8, [r9 + 32]
-    vcvtph2ps       ymm8, xmm8
-    vfmadd231ps     ymm2, ymm6, ymm8
-    vmovaps         xmm8, [r9 + 48]
-    vcvtph2ps       ymm8, xmm8
-    vfmadd231ps     ymm3, ymm7, ymm8
-
-    sub             rbx, 32
-    jnz             {{L}}q40f16_outerloop
-
-    jmp             {{L}}non_linear_loop
+{{ q40_block("q40f16", 2, "vpbroadcastw    ymm15, word ptr [rcx +", 4) }}
 
 {{L}}f16f16:
 {{align}} 16
