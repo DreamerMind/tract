@@ -90,8 +90,11 @@ Windows ABI:
 {% endif %}
 
 {#
-    Shared by the two Q4_0 packings; `step` is the size of a b value, `bcast`
-    the instruction that loads one into ymm15 (the macro appends the offset).
+    Shared by the two Q4_0 packings. `step` is the size of a b value: 4 for
+    f32, which broadcasts straight out of the b panel, and 2 for f16, which
+    widens a block onto the stack first (see the `sub rsp, 128` below) so that
+    the inner loop is the load-only f32 one either way. `unroll` is how many k
+    that inner loop does per iteration.
 
     A weight byte holds row r in its low nibble and row r+16 in its high one, so
     zero-extending it to a dword gives `lo + 16*hi` -- a value the FMA can take
@@ -111,7 +114,8 @@ Windows ABI:
     nothing at k=2048 and above, where folding the blocks into ymm0-3 dominates
     the error anyway.
 #}
-{% macro q40_block(name, step, bcast, unroll) %}
+{% macro q40_block(name, step, unroll) %}
+{% if step == 2 %}{% set bp = "r8" %}{% else %}{% set bp = "rcx" %}{% endif %}
     // ymm0-3: acc
     // ymm4-5: per-block sum of b*lo, rows 0-7 and 8-15
     // ymm6-7: per-block sum of b*(lo + 16*hi), same two byte groups
@@ -121,6 +125,20 @@ Windows ABI:
     // ymm14: 8 * sum of b over the block
     // ymm15: b value
     // r9: start of the current block, where its scales live
+{% if step == 2 %}
+    // r8: the block's b values, widened to f32 on the stack. Broadcasting an
+    // f16 costs a shuffle and a convert on every k; widening the 32 of a block
+    // once leaves the inner loop identical to the f32 one, whose broadcast is
+    // load-only. rsp is restored at the single exit below, before the postamble
+    // reads the saved mxcsr off it.
+    //
+    // The preamble sets .cfi_def_cfa_offset 64 and never re-bases the CFA on
+    // rbp, so it stays rsp-relative: without the adjust below, an unwinder
+    // sampling anywhere in this loop -- the hottest code in a Q4_0 f16-activation
+    // decode -- would compute the caller's frame 128 bytes off.
+    sub             rsp, 128
+    .cfi_adjust_cfa_offset 128
+{% endif %}
     vbroadcastss    ymm13, dword ptr [{{offset}} {{L}}q40f32_mask]
 
 {{L}}{{name}}_outerloop:
@@ -133,12 +151,18 @@ Windows ABI:
     vaddps          ymm14, ymm14, [rcx + 64]
     vaddps          ymm14, ymm14, [rcx + 96]
 {% else %}
-    vcvtph2ps       ymm14, xmmword ptr [rcx]
-    vcvtph2ps       ymm8,  xmmword ptr [rcx + 16]
-    vaddps          ymm14, ymm14, ymm8
-    vcvtph2ps       ymm8,  xmmword ptr [rcx + 32]
-    vaddps          ymm14, ymm14, ymm8
-    vcvtph2ps       ymm8,  xmmword ptr [rcx + 48]
+    vcvtph2ps       ymm4, xmmword ptr [rcx]
+    vcvtph2ps       ymm5, xmmword ptr [rcx + 16]
+    vcvtph2ps       ymm6, xmmword ptr [rcx + 32]
+    vcvtph2ps       ymm7, xmmword ptr [rcx + 48]
+    add             rcx, 64
+    vmovups         [rsp], ymm4
+    vmovups         [rsp + 32], ymm5
+    vmovups         [rsp + 64], ymm6
+    vmovups         [rsp + 96], ymm7
+    mov             r8, rsp
+    vaddps          ymm14, ymm4, ymm5
+    vaddps          ymm8, ymm6, ymm7
     vaddps          ymm14, ymm14, ymm8
 {% endif %}
     vextractf128    xmm8, ymm14, 1
@@ -166,12 +190,9 @@ Windows ABI:
     prefetcht0      [rax + {{ 2048 + p * 64 }}]
 {% endfor %}
 {% for u in range(0, unroll) %}
-    {{ bcast }} {{ u * step }}]
+    vbroadcastss    ymm15, dword ptr [{{bp}} + {{ u * 4 }}]
     vpmovzxbd       ymm9,  qword ptr [rax + {{ u * 16 }}]      // bytes 0-7
     vpmovzxbd       ymm10, qword ptr [rax + {{ u * 16 + 8 }}]  // bytes 8-15
-{% if step == 2 %}
-    vcvtph2ps       ymm15, xmm15
-{% endif %}
     vpand           ymm11, ymm9,  ymm13
     vpand           ymm12, ymm10, ymm13
     vcvtdq2ps       ymm9,  ymm9
@@ -185,7 +206,7 @@ Windows ABI:
 {% endfor %}
 
     add             rax, {{ unroll * 16 }}
-    add             rcx, {{ unroll * step }}
+    add             {{bp}}, {{ unroll * 4 }}
     sub             rdx, 1
     jnz             {{L}}{{name}}_innerloop
 
@@ -213,14 +234,18 @@ Windows ABI:
     sub             rbx, 32
     jnz             {{L}}{{name}}_outerloop
 
+{% if step == 2 %}
+    add             rsp, 128
+    .cfi_adjust_cfa_offset -128
+{% endif %}
     jmp             {{L}}non_linear_loop
 {% endmacro %}
 
 {{L}}q40f32:
-{{ q40_block("q40f32", 4, "vbroadcastss    ymm15, dword ptr [rcx +", 4) }}
+{{ q40_block("q40f32", 4, 4) }}
 
 {{L}}q40f16:
-{{ q40_block("q40f16", 2, "vpbroadcastw    ymm15, word ptr [rcx +", 4) }}
+{{ q40_block("q40f16", 2, 4) }}
 
 {{L}}f16f16:
 {{align}} 16
